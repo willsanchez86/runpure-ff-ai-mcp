@@ -1,0 +1,3 @@
+mutation RemoveFromWatchList($playerIds: [ID!]!) {
+  removeFromWatchList(playerIds: $playerIds) { changed unchanged watchList { playerId kind name position team addedAt } }
+}

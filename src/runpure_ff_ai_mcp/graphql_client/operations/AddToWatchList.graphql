@@ -1,0 +1,3 @@
+mutation AddToWatchList($playerIds: [ID!]!) {
+  addToWatchList(playerIds: $playerIds) { changed unchanged watchList { playerId kind name position team addedAt } }
+}
