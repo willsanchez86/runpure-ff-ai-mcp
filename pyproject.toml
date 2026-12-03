@@ -30,7 +30,7 @@ build-backend = "hatchling.build"
 packages = ["src/runpure_ff_ai_mcp"]
 
 [tool.ruff]
-line-length = 110
+line-length = 120
 target-version = "py313"
 extend-exclude = ["notebooks"]
 
@@ -46,6 +46,8 @@ ignore = ["D107", "D105"]
 include = ["src", "tests", "scripts"]
 typeCheckingMode = "strict"
 pythonVersion = "3.13"
+venvPath = "."
+venv = ".venv"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

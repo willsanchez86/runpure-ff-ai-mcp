@@ -1,0 +1,6 @@
+query PlayerStats($input: PlayerStatsInput!) {
+  playerStats(input: $input) {
+    season fromWeek toWeek lastWeekComplete truncated unknownIds
+    rows { playerId name position team week weeksPlayed values { metric value } }
+  }
+}

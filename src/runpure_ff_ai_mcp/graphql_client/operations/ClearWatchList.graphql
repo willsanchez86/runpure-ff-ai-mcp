@@ -1,0 +1,3 @@
+mutation ClearWatchList {
+  clearWatchList { changed unchanged watchList { playerId kind name position team addedAt } }
+}
