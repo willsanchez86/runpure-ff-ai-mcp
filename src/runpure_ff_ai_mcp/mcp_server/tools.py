@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -21,6 +22,7 @@ from .http import RECORD_HEADER, RECORDS, RequestRecord
 from .metrics import Metric, Position, same_family
 from .writes import change_list
 
+logger = logging.getLogger("runpure.mcp")
 TOOL_SECONDS = 28.0
 GRAPHQL_META = "runpure/graphql"
 DEFAULT_DAYS = 14
@@ -36,6 +38,19 @@ Week = Annotated[int, Field(ge=1, le=18)]
 READ = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 ADD = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
 DESTROY = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=False)
+
+TOOL_NAMES = frozenset(
+    {
+        "find_players",
+        "player_stats",
+        "get_watch_list",
+        "watch_list_changes",
+        "add_to_watch_list",
+        "remove_from_watch_list",
+        "clear_watch_list",
+    }
+)
+"""The only tools this server has."""
 
 ASK_FIRST = "Ask the person first before removing anything, clearing the list, or changing more than one entry."
 
@@ -90,6 +105,10 @@ async def _run(
             error = (problem.code, str(problem))
         except TimeoutError:
             error = ("TIMEOUT", "the request took too long; for a change, read the list to see what happened")
+        except Exception as problem:
+            # the type is logged; the text could hold anything
+            logger.error("tool %s failed: %s", tool, type(problem).__name__)
+            error = ("INTERNAL_ERROR", "the server failed; for a change, read the list to see what happened")
         for call in log.calls:
             deps.recorder.note(
                 "graphql_call",
