@@ -9,7 +9,7 @@ import asyncio
 import json
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from enum import StrEnum
 from typing import Any, Literal, cast
@@ -17,7 +17,7 @@ from typing import Any, Literal, cast
 from opentelemetry.sdk.trace import Span
 
 from ..tracing.record import Recorder, fail, put, trace_id_of, traceparent
-from .limits import Budget, LimitReachedError, Limits
+from .limits import Budget, CallPurpose, LimitReachedError, Limits
 from .model import Model, ModelError, ModelReply, ToolRequest
 from .plan import (
     TOOL_FOR,
@@ -29,6 +29,7 @@ from .plan import (
     PlanBuilder,
     PlanChangedError,
     list_after,
+    material_change,
 )
 from .prompt import PROMPT_VERSION, system_prompt
 from .session import EXPECTED_TOOLS, ToolReply, ToolSession, contract_id
@@ -46,11 +47,13 @@ class Outcome(StrEnum):
     NOT_APPLIED = "not_applied"
     UNKNOWN = "unknown"
     DECLINED = "declined"
+    LIST_CHANGED = "list_changed"
     CANCELED = "canceled"
     STOPPED_AT_LIMIT = "stopped_at_limit"
     MODEL_FAILED = "model_failed"
     SIGN_IN_FAILED = "sign_in_failed"
     SERVER_FAILED = "server_failed"
+    FAILED = "failed"
 
 
 @dataclass(frozen=True)
@@ -61,6 +64,8 @@ class RunResult:
     answer: str
     outcome_line: str | None
     trace_id: str
+    trace_problem: str | None = None
+    """Why the trace file wasn't saved; never changes the outcome."""
 
 
 class DroppedError(Exception):
@@ -80,6 +85,7 @@ class _Request:
     builder: PlanBuilder
     span: Span
     messages: list[Any]
+    limit: str | None = None
     names: dict[str, str] = field(default_factory=dict[str, str])
     plan: Plan = field(default_factory=lambda: Plan(()))
     before: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
@@ -112,7 +118,7 @@ class Agent:
         self._note: str | None = None
 
     async def handle(self, message: str) -> RunResult:
-        """Handle one message. Every path ends with a result and one trace file."""
+        """Handle one message. Every path ends with a result, and with a trace file unless it can't be saved."""
         with self._recorder.span(
             "request",
             "request",
@@ -141,10 +147,16 @@ class Agent:
                 answer=result.answer,
                 outcome_line=result.outcome_line,
                 model_calls=budget.model_calls,
+                unmeasured_model_calls=budget.unmeasured_model_calls,
                 tool_calls=budget.tool_calls,
+                proposed_writes=budget.proposed_writes,
+                server_calls_model=budget.server_calls["model"],
+                server_calls_execution=budget.server_calls["execution"],
+                server_calls_check=budget.server_calls["check"],
                 total_tokens=budget.tokens,
+                limit=request.limit,
             )
-            return result
+        return replace(result, trace_problem=self._recorder.failure_of(result.trace_id))
 
     async def _guarded(self, request: _Request) -> RunResult:
         """Turn every way of failing into a truthful result."""
@@ -153,7 +165,7 @@ class Agent:
         except DroppedError as dropped:
             return self._drop(request, dropped.outcome, dropped.line)
         except LimitReachedError as reached:
-            put(request.span, limit=reached.name)
+            request.limit = reached.name
             line = f"Stopped at a limit ({reached.name}). Nothing was changed."
             return self._drop(request, Outcome.STOPPED_AT_LIMIT, line)
         except ModelError as error:
@@ -166,6 +178,10 @@ class Agent:
             if task is not None:
                 task.uncancel()
             return await self._after_cancel(request)
+        except Exception as error:
+            # only the type: the text could hold anything
+            fail(request.span, type(error).__name__)
+            return await self._after_error(request, type(error).__name__)
 
     async def _run(self, request: _Request) -> RunResult:
         answer = await self._plan(request)
@@ -174,11 +190,19 @@ class Agent:
             self._keep(request)
             return RunResult(Outcome.ANSWERED, answer, None, trace_id_of(request.span))
 
+        # the changes aren't started, and the person isn't asked, without time left to make them
+        request.budget.check_seconds(changes=True)
         before = await self._read_list(request, "before")
         request.plan, request.before = plan, before
         approval = await self._approve(request, plan, before)
         if not approval.approved:
             return await self._declined(request, before)
+        if approval.asked:
+            now = await self._read_list(request, "recheck")
+            changed = material_change(plan, ids(before), ids(now))
+            if changed:
+                return self._approval_expired(request, plan, changed, before, now)
+            request.before = before = now
         await self._execute(request, plan, approval)
         return await self._report(request, plan, before)
 
@@ -187,9 +211,9 @@ class Agent:
     async def _plan(self, request: _Request) -> str:
         """Let the model read and propose until it ends its turn."""
         while True:
-            request.budget.start_model_call(keep_one=not request.builder.empty)
             reply = await self._ask_model(request, "planning", "auto")
-            request.budget.add_tokens(reply.tokens)
+            if request.budget.tokens > self._limits.tokens:
+                raise LimitReachedError("tokens")
             if reply.stop_reason == "end_turn" and not reply.requests:
                 request.messages.append({"role": "assistant", "content": reply.content})
                 return reply.text
@@ -212,11 +236,12 @@ class Agent:
         if not isinstance(given, dict):
             raise DroppedError(Outcome.MODEL_FAILED, "The model's tool call was malformed. Nothing was changed.")
         arguments = cast("dict[str, Any]", given)
-        request.budget.start_tool_call()
+        request.budget.start_tool_call(changes=not request.builder.empty)
         if wanted.name in WRITE_TOOLS:
             text, is_error = self._propose(request, wanted.name, arguments)
         else:
-            reply = await self._call(request, wanted.name, arguments, "planning")
+            seconds = request.budget.planning_seconds(changes=not request.builder.empty)
+            reply = await self._call(request, wanted.name, arguments, "planning", seconds)
             if reply.code == "SIGN_IN_FAILED":
                 raise DroppedError(
                     Outcome.SIGN_IN_FAILED, "Sign-in failed. Sign in and try again. Nothing was changed."
@@ -233,6 +258,7 @@ class Agent:
                 "write", "refused", stage="refused", tool=tool, arguments=to_json(arguments), error_message=str(problem)
             )
             return to_json({"status": "refused", "executed": False, "problem": str(problem)}), True
+        request.budget.proposed_writes += 1
         self._recorder.note(
             "write", "proposed", stage="proposed", tool=tool, arguments=to_json(list(operation.player_ids))
         )
@@ -273,6 +299,32 @@ class Agent:
         self._note = note("The person did not approve the proposed changes, so none were made.")
         return RunResult(Outcome.DECLINED, "", line, trace_id_of(request.span))
 
+    def _approval_expired(
+        self,
+        request: _Request,
+        plan: Plan,
+        changed: set[str],
+        before: list[dict[str, Any]],
+        now: list[dict[str, Any]],
+    ) -> RunResult:
+        """The list the person approved against is gone, so the approval is too."""
+        names = {**request.names, **names_in({"watch_list": [*before, *now]})}
+        self._recorder.note(
+            "write",
+            "approval invalidated",
+            stage="approval_invalidated",
+            plan_hash=plan.digest(),
+            arguments=to_json(sorted(changed)),
+        )
+        parts = [f"{label(item, names)} was {'added' if item in ids(now) else 'removed'}" for item in sorted(changed)]
+        line = (
+            f"Your list changed while you were deciding: {', '.join(parts)}. "
+            "Your approval no longer applies, so nothing was changed. Ask again to see the list as it is now."
+        )
+        self._keep(request)
+        self._note = note("The list changed while the person was deciding, so none of the proposed changes were made.")
+        return RunResult(Outcome.LIST_CHANGED, "", line, trace_id_of(request.span))
+
     async def _unchanged_line(self, request: _Request, before: list[dict[str, Any]], line: str) -> str:
         try:
             after = await self._read_list(request, "confirm")
@@ -285,10 +337,18 @@ class Agent:
     # ----------------------------------------------------------- execution
 
     async def _execute(self, request: _Request, plan: Plan, approval: Approval) -> None:
-        """Run exactly the approved plan, in order. Stop at the first change that isn't confirmed."""
+        """Run exactly the approved plan, in order. Stop at the first change that isn't confirmed.
+
+        A change that has started is never cut off by the request's time limit, but none starts after it.
+        """
         if not approval.approved or approval.digest != plan.digest() or (plan.needs_approval() and not approval.asked):
             raise PlanChangedError("this plan was not approved")
         for operation in plan.operations:
+            if request.budget.seconds_left() <= 0:
+                if not request.results:
+                    raise LimitReachedError("seconds")
+                request.limit = "seconds"
+                break
             # unclear until the server says otherwise, so an interruption is reported truthfully
             request.results.append((operation, "unknown", None))
             arguments = {} if operation.change == "clear" else {"player_ids": list(operation.player_ids)}
@@ -336,7 +396,7 @@ class Agent:
             word = {"applied": "Done", "not_applied": "Not done"}.get(status, "Unclear")
             parts.append(f"{word}: {describe(operation, names)}" + (f" ({problem})" if problem else ""))
         if left:
-            parts.append(f"Not tried: {left} more")
+            parts.append(f"Not tried: {left} more" + (f" (limit: {request.limit})" if request.limit else ""))
         if after is None:
             parts.append("The list couldn't be read back")
         else:
@@ -361,10 +421,12 @@ class Agent:
         report = note(f"What happened: {to_json(facts)}. Tell the person, briefly. You can't make more changes now.")
         request.messages.append({"role": "user", "content": [{"type": "text", "text": report}]})
         try:
-            request.budget.start_model_call(keep_one=False)
             reply = await self._ask_model(request, "answer", "none")
-            request.budget.tokens += reply.tokens
-        except (LimitReachedError, ModelError):
+            if request.budget.tokens > self._limits.tokens:
+                request.limit = "tokens"
+        except (LimitReachedError, ModelError) as problem:
+            if isinstance(problem, LimitReachedError):
+                request.limit = request.limit or problem.name
             self._history = [*request.messages[:-1]]
             self._note = report
             return ""
@@ -403,20 +465,41 @@ class Agent:
             line = "Canceled. Nothing was changed by this request. The list couldn't be read to confirm it."
         return self._drop(request, Outcome.CANCELED, line)
 
+    async def _after_error(self, request: _Request, error_type: str) -> RunResult:
+        """Report an unexpected error from what the list shows, never from what was meant to happen."""
+        if not request.results:
+            return self._drop(
+                request, Outcome.FAILED, f"Something unexpected went wrong ({error_type}). Nothing was changed."
+            )
+        self._note = note("An error happened while changes were being made. Read the list before describing it.")
+        try:
+            outcome, line, _ = await self._verify(request, request.plan, request.before)
+        except Exception as error:
+            fail(request.span, type(error).__name__)
+            outcome, line = Outcome.UNKNOWN, "Some changes may have been made, and the list couldn't be checked."
+        return RunResult(
+            outcome, "", f"Something unexpected went wrong ({error_type}). {line}", trace_id_of(request.span)
+        )
+
     # -------------------------------------------------------------- calls
 
     async def _ask_model(
         self, request: _Request, phase: Literal["planning", "answer"], choice: Literal["auto", "none"]
     ) -> ModelReply:
+        system, budget = system_prompt(self._today), request.budget
+        planned = phase == "planning" and not request.builder.empty
+        size = len(to_json([system, request.messages, self._tools.model_tools]).encode(errors="replace"))
+        max_tokens = budget.start_model_call(size, keep_one=planned, changes=planned)
         with self._recorder.span("model_call", phase, phase=phase, model=self._model.name) as span:
-            seconds = max(1.0, request.budget.seconds_left())
+            seconds = budget.planning_seconds(changes=planned)
             try:
                 async with asyncio.timeout(seconds):
                     reply = await self._model.reply(
-                        system_prompt(self._today), request.messages, self._tools.model_tools, choice, seconds
+                        system, request.messages, self._tools.model_tools, choice, seconds, max_tokens
                     )
             except TimeoutError:
                 raise LimitReachedError("seconds") from None
+            budget.end_model_call(reply.tokens)
             asked = [{"tool": wanted.name, "arguments": wanted.arguments} for wanted in reply.requests]
             put(
                 span,
@@ -430,9 +513,21 @@ class Agent:
             )
             return reply
 
-    async def _call(self, request: _Request, tool: str, arguments: dict[str, Any], phase: str) -> ToolReply:
+    async def _call(
+        self, request: _Request, tool: str, arguments: dict[str, Any], phase: str, seconds: float | None = None
+    ) -> ToolReply:
+        """Call the server. `seconds` is what the request has left; None for calls the limit never cuts off."""
+        purpose: CallPurpose = "model" if phase == "planning" else "execution" if phase == "execution" else "check"
+        request.budget.start_server_call(purpose)
         with self._recorder.span("tool_call", tool, tool=tool, phase=phase, arguments=to_json(arguments)) as span:
-            reply = await self._tools.call(tool, arguments, traceparent(span))
+            try:
+                async with asyncio.timeout(seconds):
+                    reply = await self._tools.call(tool, arguments, traceparent(span))
+            except TimeoutError:
+                # without `seconds` this is the tool's own failure
+                if seconds is None:
+                    raise
+                raise LimitReachedError("seconds") from None
             for call in reply.graphql:
                 self._recorder.note(
                     "graphql_call", call.operation, operation=call.operation, duration_ms=call.ms, outcome=call.outcome
@@ -443,7 +538,9 @@ class Agent:
             return reply
 
     async def _read_list(self, request: _Request, phase: str) -> list[dict[str, Any]]:
-        reply = await self._call(request, "get_watch_list", {}, phase)
+        # before a change the time limit applies; afterwards the list is read however long that takes the tool
+        seconds = request.budget.seconds_left() if phase in ("before", "recheck") else None
+        reply = await self._call(request, "get_watch_list", {}, phase, seconds)
         if reply.code == "SIGN_IN_FAILED":
             raise DroppedError(Outcome.SIGN_IN_FAILED, "Sign-in failed. Sign in and try again. Nothing was changed.")
         entries: Any = reply.data.get("watch_list")
@@ -526,7 +623,8 @@ def describe_plan(plan: Plan, names: dict[str, str], before: list[dict[str, Any]
 def write_status(reply: ToolReply) -> tuple[str, str | None]:
     """What a write tool said happened."""
     if reply.is_error:
-        # these answers mean the change was refused before anything was saved
+        # these answers mean the change was refused before anything was saved. An error without a code isn't one of
+        # them: the server may have failed after saving
         definite = {
             "BAD_INPUT",
             "NOT_FOUND",
@@ -534,7 +632,6 @@ def write_status(reply: ToolReply) -> tuple[str, str | None]:
             "ACCOUNT_REQUIRED",
             "SIGN_IN_FAILED",
             "RATE_LIMITED",
-            "REFUSED",
         }
         return ("not_applied" if reply.code in definite else "unknown"), reply.code
     status = reply.data.get("status")

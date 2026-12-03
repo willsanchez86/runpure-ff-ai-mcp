@@ -1,4 +1,4 @@
-"""Every tool against the real backend (MA-1, MA-8, MA-18, MA-20).
+"""Every tool against the real backend (MA-1, MA-8, MA-18, MA-20, MA-28).
 
 Needs a local backend with the test identity on, on a throwaway database:
 RUNPURE_TEST_BACKEND_URL, LOCAL_MCP_SECRET and LOCAL_MCP_TEST_USER. RUNPURE_TEST_APP_URL (the app's path to the same
@@ -7,8 +7,13 @@ account) adds the check that the app and the server share one list. The account'
 
 from __future__ import annotations
 
+import asyncio
 import os
+import socket
+import sys
 import time
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -201,4 +206,67 @@ async def test_an_approved_change_end_to_end_with_a_scripted_model(tmp_path: Pat
         assert {entry["playerId"] for entry in await direct("WatchList", {})} == {"DEF-KC", "DEF-DAL"}
         assert (await agent.handle("drop the Chiefs")).outcome is Outcome.DECLINED
         assert {entry["playerId"] for entry in await direct("WatchList", {})} == {"DEF-KC", "DEF-DAL"}
+        await session.call("clear_watch_list", {}, "")
+
+
+def places(folder: Path, trace_id: str) -> list[str]:
+    """Where a run's files are."""
+    return sorted(file.relative_to(folder).parts[0] for file in folder.rglob(f"{trace_id}.jsonl"))
+
+
+@asynccontextmanager
+async def server_program(traces: Path) -> AsyncGenerator[str]:
+    """The server as its own program, started the way the README says, on a free local port."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port: int = probe.getsockname()[1]
+    settings = {"RUNPURE_BACKEND_URL": BACKEND, "RUNPURE_MCP_PORT": str(port), "RUNPURE_TRACE_FOLDER": str(traces)}
+    program = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", "runpure_ff_ai_mcp.mcp_server", env={**os.environ, **settings},
+        stderr=asyncio.subprocess.DEVNULL,
+    )  # fmt: skip
+    try:
+        async with asyncio.timeout(20):
+            while True:
+                try:
+                    _, writer = await asyncio.open_connection("127.0.0.1", port)
+                except OSError:
+                    await asyncio.sleep(0.1)
+                    continue
+                writer.close()
+                break
+        yield f"http://127.0.0.1:{port}/mcp-server"
+    finally:
+        program.terminate()
+        await program.wait()
+
+
+async def test_the_server_program_and_agent_work_over_a_port(tmp_path: Path) -> None:
+    model = ScriptedModel(
+        asks(("find_players", {"team": "KC", "limit": 50})),
+        asks(("add_to_watch_list", {"player_ids": ["DEF-KC", "DEF-DAL"]})),
+        says("planned"),
+        says("Both are on your list."),
+        asks(("clear_watch_list", {})),
+        says("planned"),
+        asks(("watch_list_changes", {})),
+        says("No changes are covered."),
+    )
+    answers = ["yes", "no"]
+
+    async def ask(_prompt: str) -> str:
+        return answers.pop(0)
+
+    async with server_program(tmp_path) as url, open_session(url) as session:
+        await session.call("clear_watch_list", {}, "")
+        agent = Agent(model, session, ask, Recorder(tmp_path), date(2026, 12, 3))
+        changed = await agent.handle("watch both")
+        assert (changed.outcome, changed.trace_problem) == (Outcome.APPLIED, None)
+        assert {entry["playerId"] for entry in await direct("WatchList", {})} == {"DEF-KC", "DEF-DAL"}
+        assert (await agent.handle("clear it")).outcome is Outcome.DECLINED
+        assert (await agent.handle("what changed?")).outcome is Outcome.ANSWERED
+        assert {entry["playerId"] for entry in await direct("WatchList", {})} == {"DEF-KC", "DEF-DAL"}
+        # one run, two programs, one trace id
+        assert places(tmp_path, changed.trace_id)[-1] == "server"
+        assert len(places(tmp_path, changed.trace_id)) == 2
         await session.call("clear_watch_list", {}, "")

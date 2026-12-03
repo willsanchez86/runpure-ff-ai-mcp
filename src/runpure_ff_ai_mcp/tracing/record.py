@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
+from collections import OrderedDict
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -23,6 +25,9 @@ from opentelemetry.trace import (
 
 from .clean import environment_secrets, scrub
 
+logger = logging.getLogger("runpure.trace")
+KEPT_FAILURES = 1_000
+
 Kind = Literal["request", "model_call", "tool_call", "graphql_call", "approval", "write"]
 COUNTED: tuple[Kind, ...] = ("model_call", "tool_call", "graphql_call", "approval")
 
@@ -33,7 +38,8 @@ ALLOWED = frozenset(
         "cache_write_tokens", "total_tokens", "model_calls", "tool_calls", "tool", "arguments", "result",
         "is_error", "operation", "duration_ms", "required", "prompt", "response", "decision", "plan_hash",
         "stage", "operations", "reference_date", "prompt_version", "tool_contract", "run_label", "limit",
-        "waited_ms",
+        "waited_ms", "unmeasured_model_calls", "proposed_writes", "server_calls_model", "server_calls_execution",
+        "server_calls_check",
     }
 )  # fmt: skip
 """The only attributes that are ever written. Headers, tokens and environment values have no name here."""
@@ -64,12 +70,16 @@ def trace_id_of(span: Span) -> str:
 
 
 class FileProcessor(SpanProcessor):
-    """Collects a run's spans and writes them as one file when its first span ends."""
+    """Collects a run's spans and writes them as one file when its first span ends.
+
+    A file that can't be written never stops the work being traced: the failure is logged and kept for `failure_of`.
+    """
 
     def __init__(self, folder: Path) -> None:
         self._folder = folder
         self._runs: dict[int, list[ReadableSpan]] = {}
         self._roots: dict[int, int] = {}
+        self._failures: OrderedDict[str, str] = OrderedDict()
 
     def on_start(self, span: Span, parent_context: otel_context.Context | None = None) -> None:
         """Remember the first span of a run."""
@@ -85,7 +95,19 @@ class FileProcessor(SpanProcessor):
         if self._roots.get(context.trace_id) == context.span_id:
             spans = self._runs.pop(context.trace_id)
             del self._roots[context.trace_id]
-            self._write(f"{context.trace_id:032x}", spans)
+            trace_id = f"{context.trace_id:032x}"
+            try:
+                self._write(trace_id, spans)
+            except Exception as problem:
+                # the type is logged; the text could hold anything
+                logger.error("trace %s was not saved: %s", trace_id, type(problem).__name__)
+                self._failures[trace_id] = type(problem).__name__
+                while len(self._failures) > KEPT_FAILURES:
+                    self._failures.popitem(last=False)
+
+    def failure_of(self, trace_id: str) -> str | None:
+        """Why this run's file wasn't saved, once; None when it was."""
+        return self._failures.pop(trace_id, None)
 
     def _write(self, trace_id: str, spans: list[ReadableSpan]) -> None:
         secrets = environment_secrets()
@@ -132,7 +154,8 @@ class Recorder:
 
     def __init__(self, folder: Path) -> None:
         self._provider = TracerProvider(resource=Resource.create({}), shutdown_on_exit=False)
-        self._provider.add_span_processor(FileProcessor(folder))
+        self._files = FileProcessor(folder)
+        self._provider.add_span_processor(self._files)
         self._tracer = self._provider.get_tracer("runpure")
 
     @contextmanager
@@ -160,6 +183,10 @@ class Recorder:
         finally:
             otel_context.detach(token)
             span.end()
+
+    def failure_of(self, trace_id: str) -> str | None:
+        """Why this run's file wasn't saved, once; None when it was."""
+        return self._files.failure_of(trace_id)
 
     def note(self, kind: Kind, name: str, **attributes: object) -> None:
         """Record something that has no duration."""

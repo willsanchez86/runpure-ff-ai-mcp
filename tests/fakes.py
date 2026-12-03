@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Awaitable, Callable
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import httpx2
 
@@ -84,13 +84,15 @@ class FakeBackend:
         self.calls.append((name, variables))
         if self.before:
             await self.before(name)
-        problem = self.fail.get(name)
-        if isinstance(problem, list):
-            problem = problem.pop(0) if problem else None
-        apply_first = isinstance(problem, tuple) and problem[0] == "after_applying"
-        if apply_first:
+        planned: Any = self.fail.get(name)
+        problem: Any = planned
+        if isinstance(planned, list):
+            queue = cast("list[Any]", planned)
+            problem = queue.pop(0) if queue else None
+        if isinstance(problem, tuple):
+            when, problem = cast("tuple[str, Any]", problem)
+            assert when == "after_applying"
             self._change(name, variables.get("playerIds", []))
-            problem = problem[1]
         if isinstance(problem, Exception):
             raise problem
         if isinstance(problem, httpx2.Response):
@@ -152,13 +154,24 @@ class ScriptedModel:
     def __init__(self, *replies: ModelReply | Exception | Literal["hang"]) -> None:
         self._replies = list(replies)
         self.seen: list[tuple[list[Any], str]] = []
+        self.max_tokens: list[int] = []
+        self.on_reply: Callable[[], object] | None = None
         self.hanging = asyncio.Event()
 
     async def reply(
-        self, system: str, messages: list[Any], tools: list[Any], choice: Literal["auto", "none"], seconds: float
+        self,
+        system: str,
+        messages: list[Any],
+        tools: list[Any],
+        choice: Literal["auto", "none"],
+        seconds: float,
+        max_tokens: int,
     ) -> ModelReply:
         """Return the next reply."""
         self.seen.append((json.loads(json.dumps(messages)), choice))
+        self.max_tokens.append(max_tokens)
+        if self.on_reply:
+            self.on_reply()
         if not self._replies:
             raise ModelError("the script is finished")
         item = self._replies.pop(0)

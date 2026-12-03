@@ -116,6 +116,17 @@ def check_write(tool: str, arguments: dict[str, Any]) -> Operation:
     return Operation(change, tuple(checked))
 
 
+def material_change(plan: Plan, shown: set[str], now: set[str]) -> set[str]:
+    """Entries whose change since the prompt means the approval no longer holds.
+
+    Clearing affects every entry, so any difference counts. Otherwise only entries named in the plan count.
+    """
+    changed = shown ^ now
+    if any(operation.change == "clear" for operation in plan.operations):
+        return changed
+    return changed & {player_id for operation in plan.operations for player_id in operation.player_ids}
+
+
 def list_after(before: set[str], operations: list[Operation]) -> set[str]:
     """The IDs the list should hold after these changes."""
     result = set(before)

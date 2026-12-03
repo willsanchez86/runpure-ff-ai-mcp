@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import traceback
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from datetime import date
@@ -45,12 +46,14 @@ class Person:
     def __init__(self, *answers: str | None) -> None:
         self._answers = list(answers)
         self.prompts: list[str] = []
-        self.on_ask: Callable[[], None] | None = None
+        self.on_ask: Callable[[], object] | None = None
+        self.pause = 0.0
 
     async def ask(self, prompt: str) -> str | None:
         self.prompts.append(prompt)
         if self.on_ask:
             self.on_ask()
+        await asyncio.sleep(self.pause)
         return self._answers.pop(0)
 
 
@@ -218,7 +221,8 @@ async def test_a_changed_plan_cannot_run_under_an_old_approval(tmp_path: Path) -
             Approval(other.digest(), approved=True, asked=False),
         ):
             with pytest.raises(PlanChangedError):
-                await w.agent._execute(None, other, approval)  # type: ignore[arg-type]  # noqa: SLF001
+                # the check is the first thing that happens, so no request is needed to reach it
+                await w.agent._execute(None, other, approval)  # pyright: ignore[reportPrivateUsage, reportArgumentType]
     assert w.backend.calls == []
 
 
@@ -338,13 +342,7 @@ async def test_interrupted_while_waiting_for_approval(tmp_path: Path) -> None:
     async with world(tmp_path, ScriptedModel(asks(remove("x")), says("")), "yes", entries=["x"]) as w:
         tasks: list[asyncio.Task[RunResult]] = []
         w.person.on_ask = lambda: tasks[0].cancel()
-
-        async def ask(prompt: str) -> str | None:
-            await w.person.ask(prompt)
-            await asyncio.sleep(1)
-            return "yes"
-
-        w.agent._ask = ask  # noqa: SLF001
+        w.person.pause = 1
         tasks.append(asyncio.create_task(w.say()))
         result = await tasks[0]
     assert result.outcome is Outcome.CANCELED
@@ -388,7 +386,12 @@ async def test_an_unclear_write_is_never_retried(tmp_path: Path) -> None:
 
 async def test_a_list_changed_by_someone_else_is_noticed(tmp_path: Path) -> None:
     async with world(tmp_path, ScriptedModel(asks(add("a", "b")), says(""), says("?")), "yes", entries=["x"]) as w:
-        w.person.on_ask = lambda: w.backend.entries.append("other")
+
+        async def change_it(name: str) -> None:
+            if name == "AddToWatchList":
+                w.backend.entries.append("other")
+
+        w.backend.before = change_it
         result = await w.say()
     assert result.outcome is Outcome.UNKNOWN
     assert "doesn't match" in (result.outcome_line or "")
@@ -436,10 +439,7 @@ async def test_a_server_without_exactly_seven_tools_is_refused(tmp_path: Path, m
     with pytest.raises(BaseException) as caught:  # noqa: PT011
         async with world(tmp_path, ScriptedModel()):
             pass
-    error: BaseException = caught.value
-    while isinstance(error, BaseExceptionGroup):
-        error = error.exceptions[0]  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]
-    assert "seven" in str(error)
+    assert "seven expected tools" in "".join(traceback.format_exception(caught.value))
 
 
 # ---------------------------------------------------------------------- traces

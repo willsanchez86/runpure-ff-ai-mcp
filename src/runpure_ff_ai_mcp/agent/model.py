@@ -7,8 +7,6 @@ from typing import Any, Literal, Protocol, cast
 
 import anthropic
 
-MAX_REPLY_TOKENS = 8_000
-
 
 @dataclass(frozen=True)
 class ToolRequest:
@@ -51,9 +49,15 @@ class Model(Protocol):
         ...
 
     async def reply(
-        self, system: str, messages: list[Any], tools: list[Any], choice: Literal["auto", "none"], seconds: float
+        self,
+        system: str,
+        messages: list[Any],
+        tools: list[Any],
+        choice: Literal["auto", "none"],
+        seconds: float,
+        max_tokens: int,
     ) -> ModelReply:
-        """Ask for one reply."""
+        """Ask for one reply of at most `max_tokens`."""
         ...
 
 
@@ -72,12 +76,18 @@ class ClaudeModel:
         return self._name
 
     async def reply(
-        self, system: str, messages: list[Any], tools: list[Any], choice: Literal["auto", "none"], seconds: float
+        self,
+        system: str,
+        messages: list[Any],
+        tools: list[Any],
+        choice: Literal["auto", "none"],
+        seconds: float,
+        max_tokens: int,
     ) -> ModelReply:
-        """Ask Claude for one reply."""
+        """Ask Claude for one reply of at most `max_tokens`."""
         options: dict[str, Any] = {
             "model": self._name,
-            "max_tokens": MAX_REPLY_TOKENS,
+            "max_tokens": max_tokens,
             "system": system,
             "messages": messages,
             "tools": tools,

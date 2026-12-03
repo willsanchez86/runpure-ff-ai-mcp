@@ -1,14 +1,16 @@
-"""Runs the whole HTTP application in this process: no port, no network between client and server."""
+"""Runs the HTTP application: in this process without a port, or over a real local port."""
 
 from __future__ import annotations
 
 import asyncio
+import socket
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 import httpx2
+import uvicorn
 from mcp.client.client import Client
 from mcp.client.streamable_http import streamable_http_client
 from starlette.types import ASGIApp
@@ -57,3 +59,23 @@ async def connected(app: ASGIApp, headers: dict[str, str] | None = None) -> Asyn
         Client(streamable_http_client(f"{URL}/mcp-server", http_client=http)) as client,
     ):
         yield client
+
+
+@asynccontextmanager
+async def serving(client: GraphQLClient, traces: Path, **env: str) -> AsyncGenerator[str]:
+    """The application behind the real web server on a free local port; gives its address."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port: int = probe.getsockname()[1]
+    app = make_app(client, traces, RUNPURE_MCP_PORT=str(port), **env)
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, access_log=False, log_level="warning"))
+    task = asyncio.create_task(server.serve())
+    # the web server has no event for "started"
+    async with asyncio.timeout(10):
+        while not server.started:  # noqa: ASYNC110
+            await asyncio.sleep(0.01)
+    try:
+        yield f"http://127.0.0.1:{port}/mcp-server"
+    finally:
+        server.should_exit = True
+        await task

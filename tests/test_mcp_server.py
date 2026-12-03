@@ -31,6 +31,10 @@ async def call(backend: FakeBackend, tmp_path: Path, tool: str, **arguments: Any
         return await client.call_tool(tool, arguments)
 
 
+def saved_files(folder: Path) -> list[tuple[str, str]]:
+    return [(file.stem, file.read_text(encoding="utf-8")) for file in folder.rglob("*.jsonl")]
+
+
 async def test_exactly_seven_tools_with_their_annotations(tmp_path: Path) -> None:
     async with connected(make_app(FakeBackend().client(), tmp_path)) as client:
         tools = (await client.list_tools()).tools
@@ -212,12 +216,13 @@ async def test_a_confirmed_write_the_list_does_not_show_is_unknown() -> None:
 
 
 def history(backend: FakeBackend, size: int) -> None:
+    nothing: list[Any] = []
     coverage = {"first": None, "last": None, "latestReport": None}
     backend.replies["InjuryHistory"] = lambda variables: {
         "notCovered": [item for item in variables["playerIds"] if item.startswith("DEF-")],
         "unknownIds": [],
         "players": [
-            {"playerId": item, "name": "n" * size, "coverage": coverage, "weeks": []}
+            {"playerId": item, "name": "n" * size, "coverage": coverage, "weeks": nothing}
             for item in variables["playerIds"]
             if not item.startswith("DEF-")
         ],
@@ -227,7 +232,7 @@ def history(backend: FakeBackend, size: int) -> None:
         "notCovered": [item for item in variables["playerIds"] if item.startswith("DEF-")],
         "unknownIds": [],
         "players": [
-            {"playerId": item, "name": "n", "coverage": depth, "baseline": None, "changes": []}
+            {"playerId": item, "name": "n", "coverage": depth, "baseline": None, "changes": nothing}
             for item in variables["playerIds"]
             if not item.startswith("DEF-")
         ],
@@ -337,9 +342,8 @@ async def test_log_lines_hold_no_arguments_and_server_trace_has_the_same_id(
     assert [line["outcome"] for line in tools] == ["ok", "REFUSED"]
     assert all(line["trace"] == "ab" * 16 for line in lines)
     assert "Secretname" not in caplog.text
-    files = list(tmp_path.rglob("*.jsonl"))
-    assert [file.stem for file in files] == ["ab" * 16]
-    text = files[0].read_text(encoding="utf-8")
+    ((stem, text),) = saved_files(tmp_path)
+    assert stem == "ab" * 16
     assert "graphql_call" in text
     assert "Secretname" not in text
     assert "fake-test-token-value" not in text

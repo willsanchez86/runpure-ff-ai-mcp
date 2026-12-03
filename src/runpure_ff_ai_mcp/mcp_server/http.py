@@ -1,4 +1,4 @@
-"""HTTP layer: request limit, time limit and one log line per request (spec section 4.3)."""
+"""HTTP layer: request limit, time limit, reply framing and one log line per request (spec section 4.3)."""
 
 from __future__ import annotations
 
@@ -27,6 +27,7 @@ class RequestRecord:
     trace_id: str | None = None
     tool: str | None = None
     outcome: str | None = None
+    trace_problem: str | None = None
 
 
 RECORDS: dict[str, RequestRecord] = {}
@@ -51,6 +52,18 @@ class SlidingLimit:
             return False
         times.append(now)
         return True
+
+
+def in_chunks(start: Message, method: str) -> Message:
+    """Leave out the length, so the web server sends the body in chunks (standard HTTP/1.1).
+
+    On the owner's machine, replies to MCP requests that carry a length arrive labeled as chunked without being chunked
+    (spec section 4.3). Replies that can't have a body keep their headers.
+    """
+    if method == "HEAD" or start["status"] in (204, 304):
+        return start
+    kept = [pair for pair in start.get("headers", []) if pair[0].lower() != b"content-length"]
+    return {**start, "headers": kept}
 
 
 class RequestGate:
@@ -80,6 +93,7 @@ class RequestGate:
             if message["type"] == "http.response.start":
                 status = message["status"]
                 begun = True
+                message = in_chunks(message, scope["method"])
             await send(message)
 
         try:
@@ -103,12 +117,14 @@ class RequestGate:
                 "ms": round((time.perf_counter() - started) * 1000),
                 "trace": record.trace_id or "-",
             }
+            if record.trace_problem:
+                line["trace_not_saved"] = record.trace_problem
             logger.info(json.dumps(line))
 
 
 async def _reply(send: Send, status: int, message: str, retry_after: int | None = None) -> None:
     body = json.dumps({"error": message}).encode()
-    headers = [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]
+    headers = [(b"content-type", b"application/json")]
     if retry_after:
         headers.append((b"retry-after", str(retry_after).encode()))
     await send({"type": "http.response.start", "status": status, "headers": headers})

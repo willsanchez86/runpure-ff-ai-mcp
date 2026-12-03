@@ -16,7 +16,7 @@ from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import Field
 
 from ..graphql_client.client import BackendError, CallLog, GraphQLClient
-from ..tracing.record import Recorder, fail, parse_traceparent, put
+from ..tracing.record import Recorder, fail, parse_traceparent, put, trace_id_of
 from .changes import list_changes
 from .http import RECORD_HEADER, RECORDS, RequestRecord
 from .metrics import Metric, Position, same_family
@@ -121,6 +121,7 @@ async def _run(
         put(span, outcome=record.outcome)
         if error:
             fail(span, error[0])
+    record.trace_problem = deps.recorder.failure_of(trace_id_of(span))
     summary = [{"operation": call.operation, "ms": call.duration_ms, "outcome": call.outcome} for call in log.calls]
     payload = {"error": {"code": error[0], "message": error[1]}} if error else data
     return CallToolResult(

@@ -5,6 +5,13 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Literal
+
+MAX_REPLY_TOKENS = 8_000
+MIN_REPLY_TOKENS = 512
+
+CallPurpose = Literal["model", "execution", "check"]
+"""Who wanted a call to the server: the model, the approved plan, or the program reading the list."""
 
 
 @dataclass(frozen=True)
@@ -16,6 +23,8 @@ class Limits:
     seconds: float = 120.0
     tokens: int = 60_000
     planned_entries: int = 100
+    change_seconds: float = 30.0
+    """Kept for making the changes: they aren't started with less time than this."""
 
 
 class LimitReachedError(Exception):
@@ -26,6 +35,10 @@ class LimitReachedError(Exception):
         self.name = name
 
 
+def _no_calls() -> dict[CallPurpose, int]:
+    return {"model": 0, "execution": 0, "check": 0}
+
+
 @dataclass
 class Budget:
     """What one request has used. Time spent waiting for approval isn't counted."""
@@ -33,8 +46,13 @@ class Budget:
     limits: Limits
     clock: Callable[[], float] = time.monotonic
     model_calls: int = 0
+    unmeasured_model_calls: int = 0
     tool_calls: int = 0
+    proposed_writes: int = 0
+    server_calls: dict[CallPurpose, int] = field(default_factory=_no_calls)
     tokens: int = 0
+    _sized: int = 0
+    _context: int = 0
     _waited: float = 0.0
     _started: float = field(init=False)
 
@@ -50,29 +68,48 @@ class Budget:
         """Time remaining."""
         return self.limits.seconds - (self.clock() - self._started - self._waited)
 
-    def start_model_call(self, *, keep_one: bool) -> None:
-        """Count a model call. With changes planned, one call is kept for the closing answer."""
+    def planning_seconds(self, *, changes: bool) -> float:
+        """Time remaining for planning. With changes planned, the time to make them is kept back."""
+        return self.seconds_left() - (self.limits.change_seconds if changes else 0.0)
+
+    def check_seconds(self, *, changes: bool) -> None:
+        """Stop when planning has no time left."""
+        if self.planning_seconds(changes=changes) <= 0:
+            raise LimitReachedError("seconds")
+
+    def start_model_call(self, size: int, *, keep_one: bool, changes: bool) -> int:
+        """Count a model call and return the longest reply it may give.
+
+        `size` is the size in bytes of everything sent. With changes planned, one call is kept for the closing answer.
+        """
         if self.model_calls >= self.limits.model_calls - int(keep_one):
             raise LimitReachedError("model_calls")
-        self.check()
+        self.check_seconds(changes=changes)
+        room = self.limits.tokens - self.tokens - self._estimate(size)
+        if room < MIN_REPLY_TOKENS:
+            raise LimitReachedError("tokens")
         self.model_calls += 1
+        self.unmeasured_model_calls += 1
+        self._sized = size
+        return min(MAX_REPLY_TOKENS, room)
 
-    def start_tool_call(self) -> None:
+    def end_model_call(self, tokens: int) -> None:
+        """Count the tokens a call reported."""
+        self.unmeasured_model_calls -= 1
+        self.tokens += tokens
+        self._context = tokens
+
+    def _estimate(self, size: int) -> int:
+        """Tokens the next call is likely to send: what the last call held, plus half of the bytes added since."""
+        return self._context + max(0, size - self._sized) // 2
+
+    def start_tool_call(self, *, changes: bool) -> None:
         """Count a tool call the model asked for."""
         if self.tool_calls >= self.limits.tool_calls:
             raise LimitReachedError("tool_calls")
-        self.check()
+        self.check_seconds(changes=changes)
         self.tool_calls += 1
 
-    def add_tokens(self, count: int) -> None:
-        """Count the tokens of one model call."""
-        self.tokens += count
-        if self.tokens > self.limits.tokens:
-            raise LimitReachedError("tokens")
-
-    def check(self) -> None:
-        """Stop when the time or the tokens are used up."""
-        if self.seconds_left() <= 0:
-            raise LimitReachedError("seconds")
-        if self.tokens >= self.limits.tokens:
-            raise LimitReachedError("tokens")
+    def start_server_call(self, purpose: CallPurpose) -> None:
+        """Count a call that is really sent to the server."""
+        self.server_calls[purpose] += 1

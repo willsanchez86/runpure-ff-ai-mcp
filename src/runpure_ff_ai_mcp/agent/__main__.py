@@ -57,7 +57,8 @@ async def converse() -> None:
                 print(f"\n{result.answer}")
             if result.outcome_line:
                 print(f"\n[{result.outcome_line}]")
-            print(f"[trace {result.trace_id}]\n")
+            saved = f" was NOT saved: {result.trace_problem}" if result.trace_problem else ""
+            print(f"[trace {result.trace_id}{saved}]\n")
 
 
 def main() -> None:
