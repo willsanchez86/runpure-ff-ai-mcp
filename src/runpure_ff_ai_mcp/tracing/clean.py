@@ -15,12 +15,13 @@ _PATTERNS = [
     re.compile(r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{12,}"),
     re.compile(r"\b(?:gh[pousr]_|github_pat_|xox[abprs]-|AIza|AKIA)[A-Za-z0-9_-]{10,}"),
     re.compile(r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}"),
+    # inside JSON text the quotes are escaped, so backslashes are allowed around them
     re.compile(
-        r"(?i)[\"']?\b(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key)\b[\"']?\s*[:=]\s*[^\r\n]{4,}"
+        r"(?i)\b(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key)\b[\\\"']*\s*[:=]\s*[^\r\n]{4,}"
     ),
     re.compile(
         r"(?i)\b(?:(?:api|access|refresh|id|client|secret|private)[_-]?(?:key|token|secret)|password|passwd|secret|token)\b"
-        r"[\"']?\s*[:=]\s*[\"']?[^\s\"',;&}]{6,}"
+        r"[\\\"']*\s*[:=]\s*[\\\"']*[^\s\\\"',;&}]{6,}"
     ),
     re.compile(r"https?://[^\s\"'<>]*[?&](?:code|state|token|access_token|id_token|code_challenge)=[^\s\"'<>]*"),
     re.compile(r"\b[a-z][a-z0-9+.-]*://[^\s/:@\"']+:[^\s/@\"']+@[^\s\"']+"),

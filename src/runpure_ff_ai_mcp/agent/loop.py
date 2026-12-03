@@ -81,8 +81,8 @@ class _Request:
     span: Span
     messages: list[Any]
     names: dict[str, str] = field(default_factory=dict[str, str])
-    executing: bool = False
-    waiting: bool = False
+    plan: Plan = field(default_factory=lambda: Plan(()))
+    before: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
     results: list[tuple[Operation, str, str | None]] = field(default_factory=list[tuple[Operation, str, str | None]])
 
 
@@ -175,6 +175,7 @@ class Agent:
             return RunResult(Outcome.ANSWERED, answer, None, trace_id_of(request.span))
 
         before = await self._read_list(request, "before")
+        request.plan, request.before = plan, before
         approval = await self._approve(request, plan, before)
         if not approval.approved:
             return await self._declined(request, before)
@@ -207,9 +208,10 @@ class Agent:
             raise DroppedError(
                 Outcome.MODEL_FAILED, "The model asked for a tool that doesn't exist. Nothing was changed."
             )
-        if not isinstance(wanted.arguments, dict):
+        given: Any = wanted.arguments
+        if not isinstance(given, dict):
             raise DroppedError(Outcome.MODEL_FAILED, "The model's tool call was malformed. Nothing was changed.")
-        arguments = cast("dict[str, Any]", wanted.arguments)
+        arguments = cast("dict[str, Any]", given)
         request.budget.start_tool_call()
         if wanted.name in WRITE_TOOLS:
             text, is_error = self._propose(request, wanted.name, arguments)
@@ -252,10 +254,8 @@ class Agent:
             "approval", "approval", required=True, prompt=prompt, plan_hash=digest, operations=len(plan.operations)
         ) as span:
             started = self._clock()
-            request.waiting = True
             put(span, decision="canceled")
             reply = await self._ask(prompt)
-            request.waiting = False
             waited = self._clock() - started
             request.budget.waited(waited)
             approved = (reply or "").strip().lower() in ("yes", "y")
@@ -288,7 +288,6 @@ class Agent:
         """Run exactly the approved plan, in order. Stop at the first change that isn't confirmed."""
         if not approval.approved or approval.digest != plan.digest() or (plan.needs_approval() and not approval.asked):
             raise PlanChangedError("this plan was not approved")
-        request.executing = True
         for operation in plan.operations:
             # unclear until the server says otherwise, so an interruption is reported truthfully
             request.results.append((operation, "unknown", None))
@@ -307,7 +306,6 @@ class Agent:
             )
             if status != "applied":
                 break
-        request.executing = False
 
     async def _report(self, request: _Request, plan: Plan, before: list[dict[str, Any]]) -> RunResult:
         """Read the list back, compare it, then let the model word the answer."""
@@ -393,12 +391,11 @@ class Agent:
 
     async def _after_cancel(self, request: _Request) -> RunResult:
         if request.results:
-            plan = Plan(tuple(operation for operation, _, _ in request.results))
-            _, line, _ = await self._verify(request, plan, [])
+            outcome, line, _ = await self._verify(request, request.plan, request.before)
             self._note = note(
                 "The person interrupted while changes were being made. Read the list before saying anything about it."
             )
-            return RunResult(Outcome.UNKNOWN, "", f"Interrupted. {line}", trace_id_of(request.span))
+            return RunResult(outcome, "", f"Interrupted. {line}", trace_id_of(request.span))
         try:
             entries = await self._read_list(request, "confirm")
             line = f"Canceled. Nothing was changed. Your list was read back: {count(entries)}."

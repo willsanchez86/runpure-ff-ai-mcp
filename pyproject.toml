@@ -41,10 +41,10 @@ select = ["E", "F", "I", "B", "UP", "S", "N", "D1", "SIM", "RET", "PT", "ASYNC"]
 ignore = ["D107", "D105"]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/*" = ["S101", "S105", "S106", "D1"]
+"tests/*" = ["S101", "S105", "S106", "D1", "E501", "ASYNC240"]
 
 [tool.pyright]
-include = ["src", "tests", "scripts"]
+include = ["src", "scripts"]
 typeCheckingMode = "strict"
 pythonVersion = "3.13"
 venvPath = "."

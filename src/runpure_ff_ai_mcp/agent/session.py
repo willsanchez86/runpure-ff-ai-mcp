@@ -81,7 +81,7 @@ class McpSession:
 def read_result(result: CallToolResult) -> ToolReply:
     """Read a tool result without trusting its shape."""
     text = "\n".join(part.text for part in result.content if isinstance(part, TextContent))
-    structured: Any = cast("Any", result.structured_content)
+    structured: Any = result.structured_content
     data = cast("dict[str, Any]", structured) if isinstance(structured, dict) else {}
     error: Any = data.get("error")
     code = "REFUSED" if result.is_error else None

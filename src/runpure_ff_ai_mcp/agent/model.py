@@ -75,31 +75,32 @@ class ClaudeModel:
         self, system: str, messages: list[Any], tools: list[Any], choice: Literal["auto", "none"], seconds: float
     ) -> ModelReply:
         """Ask Claude for one reply."""
-        options: dict[str, Any] = {"output_config": {"effort": self._effort}} if self._effort else {}
+        options: dict[str, Any] = {
+            "model": self._name,
+            "max_tokens": MAX_REPLY_TOKENS,
+            "system": system,
+            "messages": messages,
+            "tools": tools,
+            "tool_choice": {"type": choice},
+            "cache_control": {"type": "ephemeral"},
+            "timeout": max(1.0, seconds),
+        }
+        if self._effort:
+            options["output_config"] = {"effort": self._effort}
         try:
-            created: Any = await self._client.messages.create(
-                model=self._name,
-                max_tokens=MAX_REPLY_TOKENS,
-                system=system,
-                messages=messages,
-                tools=tools,
-                tool_choice={"type": choice},
-                cache_control={"type": "ephemeral"},
-                timeout=max(1.0, seconds),
-                **options,
-            )
+            create: Any = self._client.messages.create
+            message = cast("anthropic.types.Message", await create(**options))
         except anthropic.APIStatusError as error:
             raise ModelError(f"the model service answered with status {error.status_code}") from None
         except anthropic.AnthropicError as error:
             raise ModelError(f"the model service failed: {type(error).__name__}") from None
-        message = cast("anthropic.types.Message", created)
         requests: list[ToolRequest] = []
         texts: list[str] = []
         for block in message.content:
             if block.type == "text":
                 texts.append(block.text)
             elif block.type == "tool_use":
-                requests.append(ToolRequest(block.id, block.name, block.input))
+                requests.append(ToolRequest(block.id, block.name, cast("Any", block.input)))
         usage = message.usage
         return ModelReply(
             stop_reason=message.stop_reason,
