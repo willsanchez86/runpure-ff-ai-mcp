@@ -12,8 +12,8 @@ The server has no model and no database driver. It calls the [backend](https://g
 
 | Part | State |
 |---|---|
-| Seven tools, checked against the real backend on real NFL data | Works, with the client and server in one process |
-| The same over a local network port | **Not verified.** On the one machine tried, some replies arrived with wrong framing. The cause is not known |
+| Seven tools, checked against the real backend on real NFL data | Works |
+| The same over a local network port | Works on the one machine tried. Replies are sent in chunks, because replies with a length arrived broken there; the cause is not known |
 | Agent: approval rules, limits, outcome reports | Tested with a scripted model |
 | Agent with a real Claude model | **Not run yet** |
 | Trace files and the labeling notebook | Works. The notebook's code is tested without Jupyter |
@@ -37,6 +37,8 @@ Development only. Don't put this server on a public network: it accepts anyone w
 
 The agent collects every change from one message before any runs. It asks once for the whole plan when that plan removes anything, clears the list, or adds more than one entry. Only `yes` or `y` approves. Adding one entry needs no approval.
 
+After a yes, the agent reads the list again. If it changed in a way that matters, nothing runs and it says what changed. **This is not a lock:** an entry that another program adds just before an approved clear is still removed, without being shown.
+
 **This is enforced by the agent, not by the server.** Another AI client decides for itself whether to ask first. The server tells it to ask, but can't make it.
 
 ## Limits
@@ -45,7 +47,7 @@ The agent collects every change from one message before any runs. It asks once f
 - Injury history compares weekly reports; changes inside a week aren't kept. Depth charts start 2026-03-22. Missing data is reported as unknown.
 - Team defenses have no injury or depth-chart history.
 - `watch_list_changes` returns about 30,000 characters at most and names the players it left out.
-- The agent stops a request at 10 model calls, 20 tool calls, 120 seconds, 60,000 tokens or 100 planned entries. The server allows 60 requests a minute. These numbers are provisional.
+- The agent stops a request at 10 model calls, 20 tool calls, 120 seconds, 60,000 tokens or 100 planned entries. Tokens are estimated before each model call, so one call can still pass that limit. A change in progress is never cut off, and the list is always read back after changes. The server allows 60 requests a minute. These numbers are provisional.
 
 ## Set up
 
@@ -69,11 +71,11 @@ Needs Python 3.13, [uv](https://docs.astral.sh/uv/) and the backend running loca
 ## Test
 
 - `uv run pytest` runs everything that needs no backend.
-- `uv run ruff check .` and `uv run pyright` check style and types. Pyright covers the product code, not the tests.
+- `uv run ruff check .` and `uv run pyright` check style and types, in the tests too.
 - `python scripts/build_manifest.py PATH_TO_BACKEND/persisted/mcp.json` registers changed operations with the backend.
 
 ## Traces
 
-Each agent request writes `traces/<date>/<trace id>.jsonl`: model calls, tool calls with arguments and results, GraphQL calls, approvals and the outcome. Text is cleaned of anything that looks like a credential. Traces hold what you typed and what the tools returned. They stay on your computer: Git ignores them, and nothing deletes them for you.
+Each agent request writes `traces/<date>/<trace id>.jsonl`: model calls, tool calls with arguments and results, GraphQL calls, approvals and the outcome. Text is cleaned of anything that looks like a credential. Traces hold what you typed and what the tools returned. They stay on your computer: Git ignores them, and nothing deletes them for you. If a trace can't be saved, the agent says so; the result of the request doesn't change.
 
 Read and label them in `notebooks/label_traces.ipynb` (`uv sync --group notebook`).

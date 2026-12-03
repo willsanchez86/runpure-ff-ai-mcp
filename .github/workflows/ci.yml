@@ -1,0 +1,30 @@
+# Runs format, lint, types, tests and the dependency audit on every pull request and push to main.
+# Tests marked "backend" need a running backend and are skipped here; they are run on the owner's machine.
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install uv
+        run: pip install "uv==0.13.12"
+      - run: uv sync --locked --group dev
+      - run: uv run ruff format --check .
+      - run: uv run ruff check .
+      - run: uv run pyright
+      - run: uv run pytest
+      - name: No trace, label or environment file is tracked
+        run: uv run python scripts/check_no_traces.py
+      - name: Dependency advisories
+        run: |
+          uv export --locked --no-emit-project --format requirements-txt > "$RUNNER_TEMP/requirements.txt"
+          uv run pip-audit --requirement "$RUNNER_TEMP/requirements.txt" --disable-pip --require-hashes
