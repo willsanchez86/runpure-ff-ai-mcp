@@ -26,6 +26,8 @@ from .test_agent import CLEAR, TODAY, World, add, remove, world
 
 pytestmark = pytest.mark.anyio
 Call = Callable[[str, dict[str, Any], str], Any]
+# A file where a folder should be: Windows raises the first, Linux the second.
+FOLDER_BLOCKED = {"FileExistsError", "NotADirectoryError"}
 
 
 def one_add() -> ScriptedModel:
@@ -56,7 +58,8 @@ async def test_a_server_trace_that_cannot_be_saved_changes_no_outcome(
     assert any(result.trace_id in record.message for record in caplog.records if record.name == "runpure.trace")
     lines = [json.loads(record.message) for record in caplog.records if record.name == "runpure.mcp"]
     (line,) = [line for line in lines if line["tool"] == "add_to_watch_list"]
-    assert (line["outcome"], line["trace_not_saved"]) == ("ok", "FileExistsError")
+    assert line["outcome"] == "ok"
+    assert line["trace_not_saved"] in FOLDER_BLOCKED
 
 
 async def test_an_agent_trace_that_cannot_be_saved_changes_no_outcome(
@@ -68,7 +71,7 @@ async def test_an_agent_trace_that_cannot_be_saved_changes_no_outcome(
         agent = Agent(w.model, w.session, w.person.ask, Recorder(blocked), TODAY)
         result = await agent.handle("please")
     assert (result.outcome, result.answer, w.backend.entries) == (Outcome.APPLIED, "ok", ["a"])
-    assert result.trace_problem == "FileExistsError"
+    assert result.trace_problem in FOLDER_BLOCKED
     assert any(result.trace_id in record.message for record in caplog.records if record.name == "runpure.trace")
 
 
