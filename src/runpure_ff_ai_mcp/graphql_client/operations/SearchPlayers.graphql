@@ -1,0 +1,6 @@
+query SearchPlayers($name: String, $team: String, $position: PlayerPosition, $limit: Int) {
+  searchPlayers(name: $name, team: $team, position: $position, limit: $limit) {
+    items { id name position team jerseyNumber age yearsExp gameStatus practiceStatus rosterStatus rosterStatusDescription }
+    truncated
+  }
+}

@@ -1,0 +1,13 @@
+query InjuryHistory($playerIds: [ID!]!, $since: String!, $changesOnly: Boolean) {
+  injuryHistory(playerIds: $playerIds, since: $since, changesOnly: $changesOnly) {
+    notCovered unknownIds
+    players {
+      playerId name
+      coverage { first { season week } last { season week } latestReport { season week } }
+      weeks {
+        season week gameType gameDate team teamInferred listing gameStatus practiceStatus primaryInjury comparison
+        previous { season week team listing gameStatus practiceStatus primaryInjury }
+      }
+    }
+  }
+}

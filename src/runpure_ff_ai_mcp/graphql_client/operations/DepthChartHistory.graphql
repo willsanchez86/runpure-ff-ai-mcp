@@ -1,0 +1,15 @@
+query DepthChartHistory($playerIds: [ID!]!, $since: String!) {
+  depthChartHistory(playerIds: $playerIds, since: $since) {
+    notCovered unknownIds
+    players {
+      playerId name
+      coverage { firstSnapshot lastSnapshot startsAfterSince unmatchedRows }
+      baseline { observedAt slots { team formation position slot rank } }
+      changes {
+        observedAt previousObservedAt
+        before { team formation position slot rank }
+        after { team formation position slot rank }
+      }
+    }
+  }
+}

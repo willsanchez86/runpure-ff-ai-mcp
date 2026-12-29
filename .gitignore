@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+dist/
+.env
+.env.*
+!.env.example
+# raw traces and labels are never published
+traces/
+labels/
+.ipynb_checkpoints/
