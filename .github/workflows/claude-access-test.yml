@@ -1,0 +1,8 @@
+name: claude-access-test
+on: workflow_dispatch
+permissions: {}
+jobs:
+  noop:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo test
